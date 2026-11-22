@@ -57,7 +57,7 @@ function Enroll() {
 
   const s = structure.data;
   const activeSeries = s?.series.filter((x) => !x.is_archived) ?? [];
-  const groups = s?.groups.filter((g) => g.series_id === seriesId && !g.is_archived && g.open_enrollment) ?? [];
+  const groups = s?.groups.filter((g) => g.series_id === seriesId && !g.is_archived) ?? [];
 
   const submit = async () => {
     if (!groupId || !name.trim()) return void toast.error("Completează numele și grupa.");
@@ -105,7 +105,7 @@ function Enroll() {
             <Label>Grupă</Label>
             <Select value={groupId} onValueChange={setGroupId} disabled={!seriesId}>
               <SelectTrigger><SelectValue placeholder="Alege grupa" /></SelectTrigger>
-              <SelectContent>{groups.map((g) => <SelectItem key={g.id} value={g.id}>{g.name}</SelectItem>)}</SelectContent>
+              <SelectContent>{groups.length ? groups.map((g) => <SelectItem key={g.id} value={g.id}>{g.name}</SelectItem>) : <div className="px-2 py-1.5 text-sm text-muted-foreground">Nicio grupă în această serie.</div>}</SelectContent>
             </Select>
           </div>
           <div className="space-y-1.5">
