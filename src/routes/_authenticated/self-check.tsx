@@ -2,12 +2,13 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
-import { MessageSquareWarning, ReceiptText, Send, Upload } from "lucide-react";
+import { FileText, MessageSquareWarning, ReceiptText, Send, Upload, X } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/lib/auth";
 import { fetchMyStudent } from "@/lib/data";
 import { fetchSettings } from "@/lib/drc/settings";
 import { loadGerberZip } from "@/lib/gerber/load";
+import { mergeUpload, packSet, unzipToSet, type UploadSet } from "@/lib/gerber/uploadSet";
 import { runDrc, type DrcReport } from "@/lib/drc/engine";
 import type { Layer } from "@/lib/gerber/types";
 import { DrcReportView } from "@/components/DrcReportView";
@@ -43,7 +44,8 @@ function SelfCheck() {
   const { user } = useAuth();
   const qc = useQueryClient();
   const inputRef = useRef<HTMLInputElement>(null);
-  const lastFile = useRef<File | null>(null);
+  const lastFile = useRef<Blob | null>(null);
+  const [workSet, setWorkSet] = useState<UploadSet>(new Map());
   const [busy, setBusy] = useState<string | null>(null);
   const [drag, setDrag] = useState(false);
   const [current, setCurrent] = useState<Current | null>(null);
@@ -78,18 +80,21 @@ function SelfCheck() {
   const st = student.data;
   const pins = useQuery({ queryKey: ["my-annotations", st.id], queryFn: () => fetchAnnotations(st.id) });
 
-  const run = async (file: File) => {
-    if (!/\.zip$/i.test(file.name)) return void toast.error("Încarcă o arhivă .zip cu fișierele Gerber și Excellon.");
-    lastFile.current = file;
+  const runSet = async (set: UploadSet, label: string) => {
+    if (!set.size) return void toast.error("Nu a rămas niciun fișier de verificat.");
     try {
       setBusy("Se parsează straturile…");
+      const file = await packSet(set);
+      lastFile.current = file;
       const layers = await loadGerberZip(file);
-      if (!layers.length) throw new Error("Arhiva nu conține fișiere Gerber/Excellon recunoscute.");
+      if (!layers.length) throw new Error("Nu am găsit fișiere Gerber/Excellon recunoscute.");
+      setWorkSet(set);
       setBusy("Se rulează DRC…");
       const settings = await fetchSettings(st.groups?.series_id ?? null);
       const report = runDrc(layers, st.variant, settings);
       setBusy("Se salvează revizia…");
-      const path = `${user.id}/${Date.now()}-${file.name.replace(/[^\w.-]/g, "_")}`;
+      const fileName = label;
+      const path = `${user.id}/${Date.now()}-${fileName.replace(/[^\w.-]/g, "_")}`;
       const up = await supabase.storage.from("gerbers").upload(path, file, { contentType: "application/zip" });
       if (up.error) throw up.error;
       const revision = (history.data?.filter((h) => h.kind === "SELF_CHECK").length ?? 0) + 1;
@@ -101,7 +106,7 @@ function SelfCheck() {
           kind: "SELF_CHECK",
           revision,
           zip_path: path,
-          file_name: file.name,
+          file_name: fileName,
           variant: st.variant,
           drc_score: report.score,
           blocking_count: report.blockingCount,
@@ -110,7 +115,7 @@ function SelfCheck() {
         .select("id")
         .single();
       if (error) throw error;
-      setCurrent({ report, layers, submissionId: data.id, zipPath: path, fileName: file.name });
+      setCurrent({ report, layers, submissionId: data.id, zipPath: path, fileName });
       qc.invalidateQueries({ queryKey: ["my-subs-all"] });
       qc.invalidateQueries({ queryKey: ["my-subs"] });
       toast.success(`Rev.${revision}: scor ${report.score}/100`);
@@ -121,13 +126,29 @@ function SelfCheck() {
     }
   };
 
+  const handleFiles = async (list: FileList | File[]) => {
+    const files = [...list];
+    if (!files.length) return;
+    const read = await Promise.all(files.map(async (f) => ({ name: f.name, data: new Uint8Array(await f.arrayBuffer()) })));
+    const { set, replaced, added, fullArchive } = await mergeUpload(workSet, read);
+    if (!fullArchive && workSet.size && (replaced.length || added.length)) toast.info(`${replaced.length ? `Înlocuit: ${replaced.join(", ")}. ` : ""}${added.length ? `Adăugat: ${added.join(", ")}.` : ""}`);
+    const zipName = files.find((f) => /\.zip$/i.test(f.name))?.name;
+    await runSet(set, zipName ?? (files.length === 1 && workSet.size ? `${current?.fileName?.replace(/\.zip$/i, "") ?? "proiect"}+${files[0]!.name}.zip`.slice(0, 120) : "fisiere-proiect.zip"));
+  };
+
+  const removeFromSet = (k: string) => {
+    const next = new Map(workSet);
+    next.delete(k);
+    void runSet(next, current?.fileName ?? "fisiere-proiect.zip");
+  };
+
   const openPast = async (s: NonNullable<typeof history.data>[number]) => {
     setBusy("Se încarcă revizia…");
     try {
       let layers: Layer[] | null = null;
       if (s.zip_path) {
         const dl = await supabase.storage.from("gerbers").download(s.zip_path);
-        if (!dl.error) layers = await loadGerberZip(dl.data);
+        if (!dl.error) { layers = await loadGerberZip(dl.data); lastFile.current = dl.data; setWorkSet(await unzipToSet(dl.data)); }
       }
       setCurrent({ report: s.report as unknown as DrcReport, layers, submissionId: s.id, zipPath: s.zip_path, fileName: s.file_name });
     } finally {
@@ -204,14 +225,30 @@ function SelfCheck() {
       <div
         onDragOver={(e) => { e.preventDefault(); setDrag(true); }}
         onDragLeave={() => setDrag(false)}
-        onDrop={(e) => { e.preventDefault(); setDrag(false); const f = e.dataTransfer.files[0]; if (f) run(f); }}
+        onDrop={(e) => { e.preventDefault(); setDrag(false); void handleFiles(e.dataTransfer.files); }}
         className={`flex flex-col items-center justify-center rounded-lg border-2 border-dashed p-10 text-center transition-colors ${drag ? "border-primary bg-accent" : "border-border bg-card"}`}
       >
         <Upload className="h-8 w-8 text-primary" />
-        <p className="mt-3 font-medium text-card-foreground">{busy ?? "Trage aici arhiva ZIP cu Gerber + Excellon"}</p>
-        <p className="mt-1 text-xs text-muted-foreground">Cupru, mască, serigrafie, pastă, contur și un singur fișier DRL.</p>
-        <Button className="mt-4" variant="secondary" disabled={!!busy} onClick={() => inputRef.current?.click()}>Alege fișier</Button>
-        <input ref={inputRef} type="file" accept=".zip" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; if (f) run(f); e.target.value = ""; }} />
+        <p className="mt-3 font-medium text-card-foreground">{busy ?? "Trage aici arhiva ZIP sau fișierele Gerber + Excellon"}</p>
+        <p className="mt-1 max-w-xl text-xs text-muted-foreground">O arhivă ZIP înlocuiește tot setul. Fișierele separate (ex. doar TOP.art corectat) înlocuiesc fișierul cu același nume, indiferent de litere mari/mici, iar restul rămân.</p>
+        <Button className="mt-4" variant="secondary" disabled={!!busy} onClick={() => inputRef.current?.click()}>Alege fișiere</Button>
+        <input ref={inputRef} type="file" multiple className="hidden" onChange={(e) => { const fl = e.target.files; if (fl) void handleFiles(fl); e.target.value = ""; }} />
+      </div>
+
+      {workSet.size > 0 && (
+        <Card>
+          <CardHeader className="pb-2"><CardTitle className="text-base">Fișierele verificate acum ({workSet.size})</CardTitle></CardHeader>
+          <CardContent className="flex flex-wrap gap-2">
+            {[...workSet.entries()].sort((a, b) => a[1].name.localeCompare(b[1].name)).map(([k, f]) => (
+              <span key={k} className="inline-flex items-center gap-1.5 rounded-md border border-border px-2 py-1 font-mono text-xs">
+                <FileText className="h-3.5 w-3.5 text-muted-foreground" />{f.name}
+                <button disabled={!!busy} onClick={() => removeFromSet(k)} aria-label={`Elimină ${f.name}`} className="text-muted-foreground hover:text-destructive"><X className="h-3 w-3" /></button>
+              </span>
+            ))}
+          </CardContent>
+        </Card>
+      )}
+      <div className="hidden" aria-hidden="true">
       </div>
 
       {current && current.report.blockingCount > 0 && (
